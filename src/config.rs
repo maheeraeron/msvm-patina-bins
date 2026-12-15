@@ -19,6 +19,9 @@ const MSVM_PATINA_CONFIG_HOB_GUID: BinaryGuid =
     BinaryGuid::from_fields(0x1feb5a86, 0x7695, 0x4a5c, 0x93, 0x49, &[0x7d, 0x24, 0x3a, 0x43, 0x99, 0x49]);
 
 const MSVM_PATINA_CONFIG_HOB_VERSION_MAJOR: u32 = 1;
+#[cfg(target_arch = "x86_64")]
+const MSVM_PATINA_CONFIG_HOB_VERSION_MINOR: u32 = 1;
+#[cfg(not(target_arch = "x86_64"))]
 const MSVM_PATINA_CONFIG_HOB_VERSION_MINOR: u32 = 0;
 
 /// This must match the configuration structure in mu_msvm
@@ -29,6 +32,9 @@ const MSVM_PATINA_CONFIG_HOB_VERSION_MINOR: u32 = 0;
 /// #if defined (MDE_CPU_AARCH64)
 ///   EFI_PHYSICAL_ADDRESS    GicDistributorBase;
 ///   EFI_PHYSICAL_ADDRESS    GicRedistributorBase;
+/// #endif
+/// #if defined (MDE_CPU_X64)
+///   UINT64                  TscFrequency;
 /// #endif
 /// } MSVM_PATINA_CONFIG;
 /// #pragma pack(pop)
@@ -43,6 +49,9 @@ pub struct MsvmPatinaConfig {
     /// Base address of the GIC redistributor (AArch64 only).
     #[cfg(target_arch = "aarch64")]
     pub gic_redistributor_base: patina::standard::efi::PhysicalAddress,
+    /// Raw TSC frequency in Hz (X64 only).
+    #[cfg(target_arch = "x86_64")]
+    pub tsc_frequency: u64,
 }
 
 /// The version prefix common to every revision of [`MsvmPatinaConfig`].
@@ -59,6 +68,25 @@ pub struct MsvmPatinaConfigVersion {
 }
 
 impl MsvmPatinaConfig {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(clippy::absurd_extreme_comparisons))]
+    fn from_bytes(data: &[u8]) -> Result<Self, EfiError> {
+        let (version, _) =
+            Ref::<_, MsvmPatinaConfigVersion>::from_prefix(data).map_err(|_| EfiError::InvalidParameter)?;
+        if version.version_major != MSVM_PATINA_CONFIG_HOB_VERSION_MAJOR
+            || version.version_minor < MSVM_PATINA_CONFIG_HOB_VERSION_MINOR
+        {
+            return Err(EfiError::InvalidParameter);
+        }
+
+        let (config, _) = Ref::<_, Self>::from_prefix(data).map_err(|_| EfiError::InvalidParameter)?;
+        #[cfg(target_arch = "x86_64")]
+        if config.tsc_frequency == 0 {
+            return Err(EfiError::InvalidParameter);
+        }
+
+        Ok(*config)
+    }
+
     /// Find the MSVM Patina Config HOB in the given HOB list and returns it.
     ///
     /// # Safety
@@ -76,35 +104,54 @@ impl MsvmPatinaConfig {
             if let Hob::GuidHob(guid_hob, data) = hob
                 && guid_hob.name == MSVM_PATINA_CONFIG_HOB_GUID
             {
-                let (version, _) = Ref::<_, MsvmPatinaConfigVersion>::from_prefix(data).map_err(|_| {
-                    log::error!("MSVM Patina Config HOB payload is too small to contain a version");
-                    EfiError::InvalidParameter
-                })?;
-
-                if version.version_major != MSVM_PATINA_CONFIG_HOB_VERSION_MAJOR {
-                    log::error!("MSVM Patina Config HOB has incorrect major version");
-                    return Err(EfiError::InvalidParameter);
-                }
-
-                // While the minor version is 0 clippy will complain, but leave the logic here for when
-                // the minor is incremented
-                #[allow(clippy::absurd_extreme_comparisons)]
-                if version.version_minor < MSVM_PATINA_CONFIG_HOB_VERSION_MINOR {
-                    log::error!("MSVM Patina Config HOB has lower minor version, cannot interpret");
-                    return Err(EfiError::InvalidParameter);
-                }
-
-                // A producer with a higher minor version may append trailing fields that this
-                // consumer does not know about, so only the known prefix is interpreted.
-                let (config, _) = Ref::<_, MsvmPatinaConfig>::from_prefix(data).map_err(|_| {
-                    log::error!("MSVM Patina Config HOB payload is smaller than its declared version requires");
-                    EfiError::InvalidParameter
-                })?;
-
-                return Ok(*config);
+                return Self::from_bytes(data);
             }
         }
 
         Err(EfiError::NotFound)
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    fn payload(major: u32, minor: u32, frequency: u64) -> [u8; 16] {
+        let mut data = [0; 16];
+        data[..4].copy_from_slice(&major.to_le_bytes());
+        data[4..8].copy_from_slice(&minor.to_le_bytes());
+        data[8..].copy_from_slice(&frequency.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn reads_raw_tsc_frequency() {
+        let data = payload(1, 1, 2_500_000_000);
+        let frequency = MsvmPatinaConfig::from_bytes(&data).unwrap().tsc_frequency;
+        assert_eq!(frequency, 2_500_000_000);
+        assert_eq!(core::mem::size_of::<MsvmPatinaConfig>(), 16);
+    }
+
+    #[test]
+    fn accepts_future_minor_version_with_trailing_fields() {
+        let mut data = [0; 24];
+        data[..16].copy_from_slice(&payload(1, 2, 3_000_000_000));
+        let frequency = MsvmPatinaConfig::from_bytes(&data).unwrap().tsc_frequency;
+        assert_eq!(frequency, 3_000_000_000);
+    }
+
+    #[test]
+    fn rejects_incompatible_versions_and_zero_frequency() {
+        for data in [payload(2, 1, 1), payload(1, 0, 1), payload(1, 1, 0)] {
+            assert!(MsvmPatinaConfig::from_bytes(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_payloads() {
+        let data = payload(1, 1, 2_500_000_000);
+        for length in 0..data.len() {
+            assert!(MsvmPatinaConfig::from_bytes(&data[..length]).is_err());
+        }
     }
 }
