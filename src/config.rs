@@ -19,10 +19,7 @@ const MSVM_PATINA_CONFIG_HOB_GUID: BinaryGuid =
     BinaryGuid::from_fields(0x1feb5a86, 0x7695, 0x4a5c, 0x93, 0x49, &[0x7d, 0x24, 0x3a, 0x43, 0x99, 0x49]);
 
 const MSVM_PATINA_CONFIG_HOB_VERSION_MAJOR: u32 = 1;
-#[cfg(target_arch = "x86_64")]
 const MSVM_PATINA_CONFIG_HOB_VERSION_MINOR: u32 = 1;
-#[cfg(not(target_arch = "x86_64"))]
-const MSVM_PATINA_CONFIG_HOB_VERSION_MINOR: u32 = 0;
 
 /// This must match the configuration structure in mu_msvm
 /// #pragma pack(push, 1)
@@ -68,12 +65,11 @@ pub struct MsvmPatinaConfigVersion {
 }
 
 impl MsvmPatinaConfig {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(clippy::absurd_extreme_comparisons))]
     fn from_bytes(data: &[u8]) -> Result<Self, EfiError> {
         let (version, _) =
             Ref::<_, MsvmPatinaConfigVersion>::from_prefix(data).map_err(|_| EfiError::InvalidParameter)?;
         if version.version_major != MSVM_PATINA_CONFIG_HOB_VERSION_MAJOR
-            || version.version_minor < MSVM_PATINA_CONFIG_HOB_VERSION_MINOR
+            || (cfg!(target_arch = "x86_64") && version.version_minor < MSVM_PATINA_CONFIG_HOB_VERSION_MINOR)
         {
             return Err(EfiError::InvalidParameter);
         }
